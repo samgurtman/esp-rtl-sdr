@@ -164,6 +164,7 @@ physical calibration or acceptance at every frequency/rate; consult
 |---|---|
 | `set/get_center_freq` | Preferred LO when idle; retune when streaming (async if called from callback) |
 | `retune_hz` | Hot LO change; **async from callback** → later `EVT_RETUNED` |
+| `retune_with_gain_hz` | Application task only. Applies RF and manual gain in one bulk pause. Retry the whole pair on BUSY. Stop after a hardware fault. |
 | `set/get_sample_rate` | Quantize to exact; **BUSY** if streaming |
 | `quantize_sample_rate` | Pure helper; no handle |
 | `read` | Blocking CU8 IQ |
@@ -223,6 +224,13 @@ static void on_evt(esp_rtl_sdr_event_t ev, const void *payload, void *ctx)
 ```
 
 ---
+
+In READ mode the driver wakes the delivery task for queued control requests.
+A 50 ms timeout remains for recovery and shutdown. The combined
+`esp_rtl_sdr_retune_with_gain_hz` call runs on the caller and emits one
+`RETUNE | CONTROL` epoch when acquisition is enabled. See the
+[API reference](API_REFERENCE.md#esp_rtl_sdr_retune_with_gain_hz) for contention
+and failure handling.
 
 ## Streaming invariants
 

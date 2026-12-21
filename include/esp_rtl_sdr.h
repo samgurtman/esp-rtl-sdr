@@ -52,7 +52,7 @@
  * - Safe: concurrent get_state / get_metrics / get_device_info / get_last_error
  *   from any task with a live handle.
  * - Safe: start / stop / retune / reset from app tasks (serialized).
- * - Forbidden: install/uninstall/start/stop/retune/reset **from the event
+ * - Forbidden: install/uninstall/start/stop/retune_with_gain_hz/reset **from the event
  *   callback task** on the same handle (ERR_REENTRANT). Other tasks may call
  *   setters while a callback is running; the guard is the calling task, not a
  *   handle-global "callback in progress" flag.
@@ -646,7 +646,7 @@ typedef struct {
  * @param payload  Event-specific pointer (may be NULL). See event enum.
  * @param user_ctx  Value from config.event_ctx.
  *
- * Must not call install/uninstall/start/stop/retune/reset on the same handle.
+ * Must not call install/uninstall/start/stop/retune_with_gain_hz/reset on the same handle.
  * May call get_state / get_metrics / get_device_info / get_last_error / release_iq_block.
  */
 typedef void (*esp_rtl_sdr_event_cb_t)(esp_rtl_sdr_event_t event,
@@ -935,6 +935,20 @@ esp_err_t esp_rtl_sdr_start(esp_rtl_sdr_handle_t handle,
  *         ERR_NOT_STREAMING / BAD_FREQ / FAULT / TIMEOUT otherwise.
  */
 esp_err_t esp_rtl_sdr_retune_hz(esp_rtl_sdr_handle_t handle, uint32_t frequency_hz);
+
+/**
+ * Apply RF and nearest manual tuner gain together during one bulk pause.
+ * Application task only. ESP_OK means both operations completed. With
+ * acquisition enabled, one FIFO reset precedes one RETUNE | CONTROL epoch.
+ * Old buffered spans retain their epoch. Allow for analog settling.
+ *
+ * ERR_BUSY leaves both requests unsubmitted if controls are queued or busy.
+ * ERR_REENTRANT from an event callback. ERR_UNSUPPORTED without manual gain
+ * or when the target bypasses the tuner. A failed hardware transaction
+ * leaves the stream in FAULT. Stop before restarting.
+ */
+esp_err_t esp_rtl_sdr_retune_with_gain_hz(esp_rtl_sdr_handle_t handle, uint32_t frequency_hz,
+                                          int gain_tenth_db);
 
 /**
  * Stop stream and run cleanup. Idempotent if already idle.

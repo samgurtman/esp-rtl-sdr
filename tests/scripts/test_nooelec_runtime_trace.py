@@ -2,7 +2,7 @@
 """Compile actual driver functions and check Nooelec wire traces (Python + g++ only).
 
 Run: python3 tests/scripts/test_nooelec_runtime_trace.py
-This mocks successful USB transfers, not ESP32 timing, hardware, or the public API.
+USB, scheduling and time are mocked. The public retune and streaming control APIs run on the host.
 """
 import os
 from pathlib import Path
@@ -15,7 +15,12 @@ FUNCTIONS = """ctrl_submit esp_rtl_sdr_get_tuner_gains esp_rtl_sdr_set_offset_tu
 map_tuner_record_for_profile run_record run_records run_profile_demod_if_restore
 run_v3_direct_tune run_v3_enter_direct run_v3_tuner_reinit run_nooelec_gain_restore run_v3_leave_direct
 trace_e4000_start_state run_e4000_masked_write run_e4000_gain run_e4000_initialize_tuner run_init_table e4000_sample_rate_record_allowed rtl_tuner_driver_for_profile run_e4000_set_zero_if run_e4000_tune run_tune run_profile_tune frontend_rf_hz apply_r820t2_gain_records apply_gain_records
-apply_tuner_agc_auto_records apply_rtl_agc_records run_bandwidth_program""".split()
+apply_tuner_agc_auto_records apply_rtl_agc_records run_bandwidth_program
+control_rf_hz sideband_pending notify_delivery_locked run_acquisition_fifo_reset
+run_retune finish_retune apply_pending_retune request_retune esp_rtl_sdr_retune_hz
+esp_rtl_sdr_retune_with_gain_hz apply_pending_sideband_ep0 apply_profile_gain_mode
+esp_rtl_sdr_set_tuner_gain esp_rtl_sdr_set_tuner_gain_mode esp_rtl_sdr_set_bias_tee
+esp_rtl_sdr_set_rtl_agc esp_rtl_sdr_set_tuner_bandwidth""".split()
 
 
 def extract(source, name):
@@ -36,7 +41,9 @@ def extract(source, name):
 
 
 HARNESS = r'''
+#include "esp_rtl_sdr_acquisition.h"
 #include <cmath>
+#include <utility>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -65,7 +72,28 @@ static unsigned checks = 0;
 #define CHECK(x) do { ++checks; if (!(x)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 static int64_t esp_timer_get_time() { return 0; }
 static void vTaskDelay(int) {}
+struct TestGate {
+    bool busy = false;
+    bool exchange(bool value) { return std::exchange(busy, value); }
+    void operator=(bool value) { busy = value; }
+    operator bool() const { return busy; }
+};
+struct TestAcquisition { bool configuration_certain = true; };
 struct esp_rtl_sdr_handle {
+    esp_rtl_sdr_config_t cfg{};
+    esp_rtl_sdr_metrics_t metrics{};
+    TestAcquisition *acquisition = nullptr;
+    TestGate ep0_sideband_busy;
+    bool paired_retune = false, destroying = false, tasks_run = true, iface_claimed = true;
+    void *delivery_task = reinterpret_cast<void *>(3), *filled_q = nullptr;
+    uint32_t live_urbs = 6;
+    bool ep_stall_recover = false;
+    uint32_t pending_retune_hz = 0, sample_rate_sps = 960000, bandwidth_requested_hz = 0;
+    bool pending_gain = false, pending_gain_mode = false, pending_bandwidth = false;
+    bool pending_bias = false, pending_bias_enable = false, pending_rtl_agc = false, pending_rtl_agc_enable = false;
+    bool bandwidth_applied_valid = false, frontend_applied_valid = false;
+    int pending_gain_tenth = 0;
+    esp_rtl_sdr_gain_mode_t pending_gain_mode_val = ESP_RTL_SDR_GAIN_MODE_MANUAL;
     void *dev = reinterpret_cast<void *>(1);
     void *ctrl_xfer = reinterpret_cast<void *>(1), *ctrl_mutex = reinterpret_cast<void *>(1);
     bool device_gone = false;
@@ -91,8 +119,12 @@ static bool api_lock_ok = true;
 static esp_err_t api_reentrant = ESP_OK;
 constexpr int kQueryLockTicks = 1;
 struct HandleLock {
-    HandleLock(esp_rtl_sdr_handle *, int = 0) {}
-    bool ok() const { return api_lock_ok; }
+    inline static bool held = false;
+    bool owned = api_lock_ok;
+    HandleLock(esp_rtl_sdr_handle *, int = 0) { CHECK(!held); held = owned; }
+    bool ok() const { return owned; }
+    void release() { if (owned) held = owned = false; }
+    ~HandleLock() { release(); }
 };
 static bool handle_ok(esp_rtl_sdr_handle *h) { return h != nullptr; }
 static esp_err_t check_not_reentrant(esp_rtl_sdr_handle *) { return api_reentrant; }
@@ -103,10 +135,57 @@ static bool fail_all_transfers = false;
 static uint8_t e4000_registers[256] = {};
 static uint8_t e4000_pointer = 0;
 static int ignored_e4000_write = -1;
+static int fail_gain_reg = -1;
+static unsigned pauses, resumes, epochs, notifications, retuned;
+static bool drain_ok = true, resume_ok = true;
+static uint32_t epoch_flags, event_hz;
+static void (*during_drain)(esp_rtl_sdr_handle *);
+static bool bulk_pause_and_drain(esp_rtl_sdr_handle *h) {
+    CHECK(!HandleLock::held && h->ep0_sideband_busy);
+    ++pauses;
+    h->pause_resubmit = true;
+    if (drain_ok) h->live_urbs = 0;
+    if (during_drain) during_drain(h);
+    return drain_ok;
+}
+static void bulk_resume(esp_rtl_sdr_handle *h) {
+    CHECK(!HandleLock::held && h->ep0_sideband_busy);
+    ++resumes;
+    h->pause_resubmit = false;
+    if (resume_ok) h->live_urbs = 6;
+}
+static bool acquisition_epoch(esp_rtl_sdr_handle *h, uint32_t flags, bool certain) {
+    if (h->acquisition) {
+        ++epochs;
+        epoch_flags = flags;
+        h->acquisition->configuration_certain = certain;
+    }
+    return true;
+}
+static void xTaskNotifyGive(void *task) {
+    CHECK(HandleLock::held && task == reinterpret_cast<void *>(3));
+    ++notifications;
+}
+constexpr bool pdTRUE = true;
+static unsigned waits;
+static void ulTaskNotifyTake(bool clear, unsigned timeout) {
+    CHECK(clear && timeout == 50 && !HandleLock::held);
+    ++waits;
+}
+static void bulk_recover_stall(esp_rtl_sdr_handle *) { std::abort(); }
+static void emit_after_unlock(esp_rtl_sdr_handle *h, esp_rtl_sdr_event_t event, const void *payload,
+                              esp_rtl_sdr_event_cb_t cb, void *ctx) {
+    CHECK(!HandleLock::held && !h->ep0_sideband_busy && !h->paired_retune);
+    cb(event, payload, ctx);
+}
+static esp_err_t apply_bandwidth_transaction(esp_rtl_sdr_handle *,uint32_t,uint32_t) { std::abort(); }
+static esp_err_t apply_bias_records(esp_rtl_sdr_handle *,bool) { std::abort(); }
+static esp_err_t run_bias_gpio_records(esp_rtl_sdr_handle *,bool) { std::abort(); }
 
 static esp_err_t wire_submit(esp_rtl_sdr_handle *, uint8_t type, uint8_t,
     uint16_t value, uint16_t index, const uint8_t *data, uint8_t length, bool, uint8_t *response=nullptr, uint16_t response_length=0) {
-    CHECK(length <= 8);
+    CHECK(!HandleLock::held && length <= 8);
+    if (index == 0x0610 && length == 2 && data[0] == fail_gain_reg) return ESP_FAIL;
     RtlControlRecord r{value, index, type, length, {}};
     if (fail_all_transfers) { wire.push_back(r); return ESP_FAIL; }
     if (response) {
@@ -154,6 +233,7 @@ static esp_err_t ctrl_transfer_locked(esp_rtl_sdr_handle *h,void *dev,uint8_t bm
 }
 // ACTUAL_DRIVER_FUNCTIONS
 // ACTUAL_START_RESTORE
+// ACTUAL_READ_DELIVERY
 static int last_tuner(uint8_t reg) {
     for (auto i = wire.rbegin(); i != wire.rend(); ++i) {
         if (i->request_type != 0x40 || i->index != 0x0610 || i->value != 0x0034 || i->length < 2) continue;
@@ -198,7 +278,108 @@ static void q_route() {
         if (r.index == 0x0610 || r.index == 0x0600) CHECK((r.value & 0xff) == 0x34);
     }
 }
+static void test_live_controls() {
+    esp_rtl_sdr_handle h;
+    TestAcquisition metadata;
+    h.acquisition = &metadata;
+    h.cfg.delivery_mode = ESP_RTL_SDR_DELIVERY_READ;
+    h.cfg.event_cb = [](esp_rtl_sdr_event_t event, const void *payload, void *) {
+        CHECK(event == ESP_RTL_SDR_EVT_RETUNED);
+        ++retuned;
+        event_hz = *static_cast<const uint32_t *>(payload);
+    };
+    h.device_caps = rtl_profile_device_capabilities(h.profile);
+    constexpr uint32_t vhf = 108160000, uhf = 334760000;
+    auto pair = [&](uint32_t rf, int gain) { return esp_rtl_sdr_retune_with_gain_hz(&h, rf, gain); };
+    CHECK(pair(vhf, 364) == ESP_RTL_SDR_ERR_NOT_STREAMING);
+    h.streaming = true; h.state = ESP_RTL_SDR_STATE_STREAMING;
+    CHECK(pair(0, 364) == ESP_RTL_SDR_ERR_BAD_FREQ);
+    CHECK(pair(1600000, 364) == ESP_RTL_SDR_ERR_UNSUPPORTED);
+    api_reentrant = ESP_RTL_SDR_ERR_REENTRANT;
+    CHECK(pair(vhf, 364) == ESP_RTL_SDR_ERR_REENTRANT);
+    CHECK(esp_rtl_sdr_retune_hz(&h, vhf) == ESP_OK && notifications == 1);
+    api_reentrant = ESP_OK;
+    CHECK(pair(uhf, 364) == ESP_RTL_SDR_ERR_BUSY && h.pending_retune_hz == vhf);
+    CHECK(!pauses && wire.empty());
+    read_delivery_pass(&h);
+    CHECK(waits == 1 && epoch_flags == ESP_RTL_SDR_ACQ_RETUNE);
+    CHECK(esp_rtl_sdr_set_tuner_gain(&h, 364) == ESP_OK && notifications == 2);
+    CHECK(pair(uhf, 372) == ESP_RTL_SDR_ERR_BUSY && h.pending_gain);
+    read_delivery_pass(&h);
+    CHECK(waits == 2 && epoch_flags == ESP_RTL_SDR_ACQ_CONTROL);
+    for (const auto &step : kR820T2GainSteps) {
+        const uint32_t target = h.frequency_hz == vhf ? uhf : vhf;
+        wire.clear(); pauses = resumes = epochs = retuned = 0;
+        CHECK(pair(target, step.tenth_db) == ESP_OK);
+        CHECK(pauses == 1 && resumes == 1 && epochs == 1 && retuned == 1 && event_hz == target);
+        CHECK(epoch_flags == (ESP_RTL_SDR_ACQ_RETUNE | ESP_RTL_SDR_ACQ_CONTROL));
+        CHECK(h.frequency_hz == target && h.metrics.frequency_hz == target && h.gain_tenth_db == step.tenth_db);
+        CHECK(h.gain_mode == ESP_RTL_SDR_GAIN_MODE_MANUAL && !sideband_pending(&h));
+        const size_t n = wire.size();
+        CHECK(n >= 5 && wire[n-5].data[0] == 5 && wire[n-4].data[0] == 7 && wire[n-3].data[0] == 12);
+        CHECK(wire[n-2].value == 0x2148 && wire[n-2].data[0] == 0x10);
+        CHECK(wire[n-1].value == 0x2148 && wire[n-1].data[0] == 0);
+        gain(step.reg05, step.reg07, 0x68);
+    }
+    during_drain = [](esp_rtl_sdr_handle *p) {
+        CHECK(esp_rtl_sdr_retune_with_gain_hz(p, uhf, 0) == ESP_RTL_SDR_ERR_BUSY);
+        CHECK(esp_rtl_sdr_set_tuner_gain(p, 0) == ESP_RTL_SDR_ERR_BUSY);
+        CHECK(esp_rtl_sdr_retune_hz(p, uhf) == ESP_OK);
+    };
+    CHECK(pair(vhf, 365) == ESP_OK && h.gain_tenth_db == 364);
+    CHECK(h.frequency_hz == vhf && h.pending_retune_hz == uhf && notifications == 3);
+    during_drain = nullptr;
+    CHECK(apply_pending_retune(&h) == ESP_OK && h.frequency_hz == uhf);
+    CHECK(esp_rtl_sdr_set_tuner_gain_mode(&h, ESP_RTL_SDR_GAIN_MODE_AUTO) == ESP_OK);
+    CHECK(esp_rtl_sdr_set_rtl_agc(&h, true) == ESP_OK && notifications == 5);
+    h.sample_rate_sps = 2400000;
+    CHECK(esp_rtl_sdr_set_tuner_bandwidth(&h, 300000) == ESP_OK && notifications == 6);
+    h.pending_bandwidth = false;
+    h.sample_rate_sps = 960000;
+    drain_ok = false;
+    during_drain = [](esp_rtl_sdr_handle *p) { CHECK(esp_rtl_sdr_set_tuner_gain(p, 402) == ESP_OK); };
+    CHECK(apply_pending_sideband_ep0(&h) == ESP_RTL_SDR_ERR_TIMEOUT);
+    CHECK(h.pending_gain && !h.pending_gain_mode && h.pending_rtl_agc && !h.ep0_sideband_busy);
+    drain_ok = true; during_drain = nullptr;
+    CHECK(apply_pending_sideband_ep0(&h) == ESP_OK && h.gain_tenth_db == 402);
+    CHECK(!sideband_pending(&h) && notifications == 7);
+    auto other = h;
+    other.profile = RtlProfileId::BlogV3;
+    other.device_caps = rtl_profile_device_capabilities(other.profile);
+    CHECK(esp_rtl_sdr_set_bias_tee(&other, false) == ESP_OK && notifications == 8);
+    other.cfg.delivery_mode = ESP_RTL_SDR_DELIVERY_BOTH;
+    CHECK(esp_rtl_sdr_set_tuner_gain(&other, 364) == ESP_OK && notifications == 8);
+    other.cfg.delivery_mode = ESP_RTL_SDR_DELIVERY_READ;
+    other.delivery_task = nullptr;
+    CHECK(esp_rtl_sdr_set_tuner_gain(&other, 372) == ESP_OK && notifications == 8);
+
+    // No success event or resume on a partial gain write, FIFO failure or failed drain.
+    for (int failure = 0; failure < 3; ++failure) {
+        auto failed = h;
+        wire.clear(); epochs = resumes = retuned = 0;
+        drain_ok = failure != 0;
+        fail_gain_reg = failure == 1 ? 7 : -1;
+        if (failure == 2) {
+            auto reference = h;
+            CHECK(esp_rtl_sdr_retune_with_gain_hz(&reference, vhf, 297) == ESP_OK);
+            fail_transfer = wire.size();
+            wire.clear(); epochs = resumes = retuned = 0;
+        }
+        CHECK(esp_rtl_sdr_retune_with_gain_hz(&failed, vhf, 297) != ESP_OK);
+        CHECK(!failed.streaming && failed.state == ESP_RTL_SDR_STATE_FAULT);
+        CHECK(!failed.ep0_sideband_busy && !failed.paired_retune && !retuned && !resumes);
+        CHECK(failed.frequency_hz == uhf && failed.gain_tenth_db == 402);
+        if (failure) CHECK(epochs == 1 && epoch_flags == ESP_RTL_SDR_ACQ_CONTROL_FAILED && !metadata.configuration_certain);
+        else CHECK(!epochs && wire.empty());
+    }
+    fail_transfer = 0; wire.clear();
+    resume_ok = false;
+    CHECK(pair(vhf, 297) == ESP_RTL_SDR_ERR_USB);
+    CHECK(!retuned && !h.streaming && h.state == ESP_RTL_SDR_STATE_FAULT);
+    resume_ok = true; wire.clear();
+}
 int main() {
+    test_live_controls();
     esp_rtl_sdr_handle h;
     for (auto profile : {RtlProfileId::BlogV4, RtlProfileId::BlogV3,
                          RtlProfileId::BlogV4L, RtlProfileId::NooelecSmartV5,
@@ -230,7 +411,7 @@ int main() {
     // Each captured gain survives a native retune and a Q -> native reinit.
     for (const auto &step : kR820T2GainSteps) {
         h = {}; wire.clear(); h.gain_mode = ESP_RTL_SDR_GAIN_MODE_MANUAL; h.gain_tenth_db = step.tenth_db;
-        CHECK(apply_gain_records(&h, step.tenth_db, &h.gain_tenth_db) == ESP_OK);
+        CHECK(apply_gain_records(&h, step.tenth_db, &h.gain_tenth_db, h.frequency_hz) == ESP_OK);
         CHECK(wire.size() == 3); gain(step.reg05, step.reg07, 0x68);
         CHECK(wire[0].data[0] == 5 && wire[1].data[0] == 7 && wire[2].data[0] == 12);
         CHECK(run_profile_tune(&h, 99100000, 0) == ESP_OK); gain(step.reg05, step.reg07, 0x68);
@@ -520,7 +701,12 @@ def build_harness(source):
     fragment = tail.split("ret = alloc_bulk_pool", 1)[0]
     wrapper = ('static esp_err_t actual_start_restore(esp_rtl_sdr_handle *handle) {\n'
                'esp_err_t ret = ESP_OK; do {\n' + fragment + '\n} while (false); return ret;\n}\n')
-    return code.replace("// ACTUAL_START_RESTORE", wrapper)
+    # Run one real READ iteration, including the wait. Omit the IQ queue path.
+    delivery = extract(source, "delivery_task_fn")[1]
+    loop = delivery[delivery.index("while (h->tasks_run)"):delivery.index("IqSlot *slot")]
+    read_pass = ("static void read_delivery_pass(esp_rtl_sdr_handle *h) {\n"
+                 + loop.replace("while (h->tasks_run)", "do") + "} while (false);\n}\n")
+    return code.replace("// ACTUAL_START_RESTORE", wrapper).replace("// ACTUAL_READ_DELIVERY", read_pass)
 
 
 def main():

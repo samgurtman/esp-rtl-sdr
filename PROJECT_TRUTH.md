@@ -22,6 +22,15 @@ Open-source honesty: [docs/AI_DEVELOPMENT_DISCLOSURE.md](docs/AI_DEVELOPMENT_DIS
 
 ---
 
+## Unreleased streaming changes
+
+**Implemented and host-tested.** The synchronous RF and manual gain API shares
+one bulk pause and one acquisition epoch. READ mode uses task notifications
+for queued controls with a bounded recovery timeout. The
+[host trace](tests/scripts/test_nooelec_runtime_trace.py) exercises Nooelec
+gain steps, contention, notification dispatch and injected failures. Physical
+retune latency, gain settling and RF acceptance remain unmeasured for these changes.
+
 ## Development honesty (read this first)
 
 | Fact | Truth |

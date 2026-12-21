@@ -208,7 +208,7 @@ if (!(caps & ESP_RTL_SDR_CAP_GAIN)) {
 | Context | Allowed | Forbidden |
 |---|---|---|
 | App FreeRTOS task | Public API subject to function-specific state/ownership rules | Concurrent `uninstall` with other calls on same handle |
-| Event callback | `get_state`, `get_metrics`, `get_device_info`, `get_last_error`, `release_iq_block`, **`retune_hz` / `set_center_freq` (queued async)** | `install`, `uninstall`, `start`, `start_hz`, `stop`, `reset`, `probe_rates` → `ERR_REENTRANT` |
+| Event callback | `get_state`, `get_metrics`, `get_device_info`, `get_last_error`, `release_iq_block`, **`retune_hz` / `set_center_freq` (queued async)** | `install`, `uninstall`, `start`, `start_hz`, `stop`, `reset`, `probe_rates`, `retune_with_gain_hz` → `ERR_REENTRANT` |
 | USB completion ISR | Nothing | All public APIs |
 
 - Query/control paths use per-handle synchronization; use one owner for lifecycle and one legacy reader. Do not infer that every public function acquires the same mutex.
@@ -995,6 +995,33 @@ if (need_jump) {
 }
 ```
 
+### `esp_rtl_sdr_retune_with_gain_hz`
+
+```c
+esp_err_t esp_rtl_sdr_retune_with_gain_hz(esp_rtl_sdr_handle_t handle, uint32_t frequency_hz,
+                                          int gain_tenth_db);
+```
+
+An application task can request a new center frequency and manual gain in one
+blocking call. The driver drains bulk once, programs the destination RF and
+nearest supported gain step, then resumes. With acquisition enabled it resets
+the FIFO once and starts one epoch with both `ESP_RTL_SDR_ACQ_RETUNE` and
+`ESP_RTL_SDR_ACQ_CONTROL`. Check the epoch and center frequency of buffered IQ
+and allow time for analog settling. `ESP_OK` reports completion of the driver
+operation. RF lock and absolute gain need separate measurements.
+
+| Result | Action |
+|---|---|
+| `ESP_OK` | Both controls completed and the driver emitted one `EVT_RETUNED` if a callback was registered. |
+| `ESP_RTL_SDR_ERR_BUSY` | Another operation owns EP0 or controls are pending. Retry the whole pair later. Neither part was queued. |
+| `ESP_RTL_SDR_ERR_REENTRANT` | Submit the pair from an application task outside the event callback. |
+| `ESP_RTL_SDR_ERR_UNSUPPORTED` | Manual gain is unavailable or the destination uses direct Q sampling. |
+| Hardware or drain failure | The pair can be partially programmed. The driver enters FAULT and suppresses the success event. Stop before restarting. |
+
+Normal frequency and streaming checks also apply. A later `retune_hz` request
+can queue for a separate pass. While a pair owns EP0, competing gain, mode,
+bias, RTL AGC, bandwidth and PPM setters return BUSY.
+
 ### `esp_rtl_sdr_stop`
 
 ```c
@@ -1310,6 +1337,10 @@ open standalone soak, calibration and loaded bias-current gates.
 | `get_tuner_bandwidths` | At 2.4 MS/s, native route: auto/200/300/500/1000/1800/2400 kHz; V4/V4L HF route: auto/200/500/2400 kHz. Size query supported. V3/Nooelec direct-Q HF returns unsupported; E4000 has no public bandwidth control. |
 | `set_tuner_bandwidth` | Queues a live filter, PLL, and demod IF change; `ESP_OK` means accepted, not applied. Zero means automatic, not sample rate or audio bandwidth. |
 | `get_tuner_bandwidth_state` | Returns requested/applied widths separately; after a failed write, applied remains the prior width if rollback succeeded. Check state/last error; failed rollback enters FAULT without IQ resume. |
+
+In READ mode, queued controls and callback retunes notify the delivery task.
+The 50 ms timeout still services endpoint recovery and shutdown. CALLBACK and
+BOTH continue waiting on the IQ queue.
 
 While streaming, gain / mode / bias / RTL AGC / tuner bandwidth **setters are async** (delivery task,
 one bulk-pause window). `ESP_OK` means the request was queued or applied on the
