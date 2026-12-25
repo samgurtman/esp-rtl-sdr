@@ -81,7 +81,7 @@ Product vision: **`docs/VISION.md`**. Silicon / DS map: **`docs/SILICON.md`**.
 
 | Area | State | Boundary |
 |---|---|---|
-| Lifecycle install/start/stop/uninstall | **Implemented** | |
+| Lifecycle install/start/stop/uninstall | **Implemented** | Host regression covers retrying stop after a failed start and disconnect with a late bulk completion. Hardware timing remains unverified for this case. |
 | Continuous bulk IQ (multi-URB) | **Implemented** | Blog V4, V4L, V3c and Nooelec SMArt V5 have documented Tab5 streaming; standalone Nooelec tests passed on 2026-10-29. E4000 also has dated Tab5 FM/RDS, multi-rate IQ and offset/lifecycle tests, but complete current-release multi-band/long-soak acceptance is still open. |
 | In-stream `retune_hz` | **Implemented** | Drain bulk before EP0; **async from callback** (0.7.3) |
 | Metrics | **Implemented** | `get_metrics` |

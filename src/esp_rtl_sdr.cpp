@@ -3840,7 +3840,9 @@ static bool complete_pending_disconnect(esp_rtl_sdr_handle *h)
     clear_profile_runtime_state(h);
     h->info = {};
     h->info.present = false;
-    h->state = ESP_RTL_SDR_STATE_IDLE;
+    // Unplug cleanup can finish before the last bulk completion. In IDLE,
+    // stop() would skip the drain even though reset() still returns BUSY.
+    h->state = h->live_urbs ? ESP_RTL_SDR_STATE_FAULT : ESP_RTL_SDR_STATE_IDLE;
     h->device_gone.store(false, std::memory_order_release);
     if (ep0_held) {
         h->ep0_sideband_busy = false;
@@ -4979,12 +4981,13 @@ esp_err_t esp_rtl_sdr_start(esp_rtl_sdr_handle_t handle,
         return ESP_OK;
     } while (0);
 
-    (void)stop_stream_internal(handle, 1000);
+    const esp_err_t cleanup = stop_stream_internal(handle, 1000);
     HandleLock lk3(handle);
     if (lk3.ok()) {
         if (handle->device_gone) ret = ESP_RTL_SDR_ERR_NO_DEVICE;
         set_error_unlocked(handle, ret);
-        if (ret == ESP_RTL_SDR_ERR_USB) {
+        // Keep the start error, but let stop() retry any unfinished cleanup.
+        if (cleanup != ESP_OK || ret == ESP_RTL_SDR_ERR_USB) {
             handle->state = ESP_RTL_SDR_STATE_FAULT;
         } else {
             handle->state = ESP_RTL_SDR_STATE_IDLE;

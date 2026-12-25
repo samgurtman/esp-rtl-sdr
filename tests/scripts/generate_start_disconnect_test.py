@@ -22,14 +22,18 @@ else:
 start_fn = function("esp_err_t esp_rtl_sdr_start(")
 admission = start_fn[start_fn.index("    HandleLock lk(handle);"):start_fn.index("    esp_err_t ret = ESP_OK;")]
 commit_start = start_fn.index("        esp_rtl_sdr_event_cb_t cb = nullptr;", start_fn.index("        handle->streaming = true;"))
-commit = start_fn[commit_start:start_fn.index("    } while (0);", commit_start)]
-failure = start_fn[start_fn.index("    (void)stop_stream_internal(handle, 1000);"):start_fn.rfind("\n}")]
+loop_end = "    } while (0);"
+commit_end = start_fn.index(loop_end, commit_start)
+commit = start_fn[commit_start:commit_end]
+failure = start_fn[commit_end + len(loop_end):start_fn.rfind("\n}")]
 for marker, code in [
     ("// ACTUAL_START_SCOPE", scope),
     ("// ACTUAL_DISCONNECT", disconnect),
     ("// ACTUAL_START_ADMISSION", admission),
     ("// ACTUAL_START_COMMIT", commit),
     ("// ACTUAL_START_FAILURE", failure),
+    ("// ACTUAL_STOP", function("esp_err_t esp_rtl_sdr_stop(")),
+    ("// ACTUAL_RESET", function("esp_err_t esp_rtl_sdr_reset(")),
 ]:
     template = template.replace(marker, code)
 Path(sys.argv[1]).write_text(template)
