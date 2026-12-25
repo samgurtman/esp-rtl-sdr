@@ -1,0 +1,111 @@
+// Exercise the driver's submission loops and callback accounting without a USB controller.
+#include "esp_rtl_sdr.h"
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+
+#define RTL_LOGW(...) ((void)0)
+#define CHECK(test) do { \
+    if (!(test)) { \
+        std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #test); \
+        std::exit(1); \
+    } \
+} while (0)
+
+struct usb_transfer_t {
+    void *device_handle = nullptr, *context = nullptr;
+    int bEndpointAddress = 0, num_bytes = 0;
+    void (*callback)(usb_transfer_t *) = nullptr;
+};
+struct esp_rtl_sdr_handle {
+    std::atomic<uint32_t> live_urbs{0};
+    bool streaming = false, pause_resubmit = false, device_gone = false, ep_stall_recover = false;
+    uint32_t bulk_num = 2, bulk_len = 512;
+    usb_transfer_t **bulk = nullptr;
+    void *dev = nullptr, *bulk_done_sem = nullptr;
+};
+
+static unsigned submitted, retired, complete_on, reject_on;
+static void xSemaphoreGive(void *) { ++retired; }
+static esp_err_t usb_host_transfer_submit(usb_transfer_t *xfer)
+{
+    const unsigned call = ++submitted;
+    if (call == reject_on) return ESP_ERR_INVALID_STATE;
+    if (call == complete_on) {
+        // The USB client can finish this transfer before submit returns.
+        CHECK(static_cast<esp_rtl_sdr_handle *>(xfer->context)->live_urbs == 1);
+        xfer->callback(xfer);
+    }
+    return ESP_OK;
+}
+
+// ACTUAL_BULK_HELPERS
+
+static void bulk_cb(usb_transfer_t *xfer)
+{
+    bulk_resubmit_or_retire(static_cast<esp_rtl_sdr_handle *>(xfer->context), xfer);
+}
+
+// ACTUAL_BULK_RESUME
+
+static esp_err_t start_pool(esp_rtl_sdr_handle *handle)
+{
+    esp_err_t ret = ESP_OK;
+    do {
+        // ACTUAL_START_SUBMIT
+    } while (0);
+    return ret;
+}
+
+int main()
+{
+    esp_rtl_sdr_handle h;
+    usb_transfer_t a, b;
+    usb_transfer_t *pool[] = {&a, &b};
+    h.bulk = pool;
+    a.context = b.context = &h;
+    a.callback = b.callback = bulk_cb;
+
+    // The first callback fails to requeue before startup submits the second URB.
+    complete_on = 1;
+    reject_on = 2;
+    CHECK(start_pool(&h) == ESP_OK);
+    CHECK(submitted == 3 && retired == 1 && h.ep_stall_recover && h.live_urbs == 1);
+    h.pause_resubmit = true;
+    b.callback(&b);
+    CHECK(h.live_urbs == 0 && retired == 2);
+
+    // A failed initial submit rolls back only its own reservation.
+    submitted = retired = complete_on = 0;
+    reject_on = 2;
+    h.pause_resubmit = h.ep_stall_recover = false;
+    CHECK(start_pool(&h) == ESP_RTL_SDR_ERR_USB);
+    CHECK(!h.streaming && h.live_urbs == 1 && retired == 0);
+    a.callback(&a);
+    CHECK(h.live_urbs == 0 && retired == 1);
+
+    // Repeat the early completion during resume after a retune.
+    h.streaming = true;
+    h.pause_resubmit = true;
+    submitted = retired = 0;
+    complete_on = 1;
+    reject_on = 2;
+    bulk_resume(&h);
+    CHECK(submitted == 3 && retired == 1 && h.ep_stall_recover && h.live_urbs == 1);
+    b.callback(&b); // Successful resubmission retains the existing count.
+    CHECK(submitted == 4 && retired == 1 && h.live_urbs == 1);
+    h.device_gone = true;
+    b.callback(&b);
+    CHECK(h.live_urbs == 0 && retired == 2);
+
+    // Resume must also undo a rejected submission without waiting for a callback.
+    h.device_gone = h.ep_stall_recover = false;
+    submitted = retired = complete_on = 0;
+    reject_on = 1;
+    bulk_resume(&h);
+    CHECK(submitted == 2 && !h.ep_stall_recover && h.live_urbs == 1);
+    h.streaming = false;
+    b.callback(&b);
+    CHECK(h.live_urbs == 0 && retired == 1);
+    return 0;
+}

@@ -218,6 +218,16 @@ functions.insert(2, function(source[producer_start:], "static void pull_ring_pus
 Path(sys.argv[1]).with_name("test_actual_acquisition_io.cpp").write_text(
     template.replace("// ACTUAL_IO_FUNCTIONS", "\n".join(functions)))
 
+template = (root / "tests/host/bulk_accounting_harness.cpp.in").read_text()
+submit_start = source.index("        handle->streaming = true;", stream_start)
+submit_end = source.index("        esp_rtl_sdr_event_cb_t cb = nullptr;", submit_start)
+helpers = [function(source, name) for name in
+           ("static esp_err_t bulk_submit_new(", "static void bulk_resubmit_or_retire(")]
+Path(sys.argv[1]).with_name("test_actual_bulk_accounting.cpp").write_text(
+    template.replace("// ACTUAL_BULK_HELPERS", "\n".join(helpers))
+            .replace("// ACTUAL_BULK_RESUME", function(source, "static void bulk_resume("))
+            .replace("        // ACTUAL_START_SUBMIT", source[submit_start:submit_end].rstrip()))
+
 template = (root / "tests/host/recovery_harness.cpp.in").read_text()
 Path(sys.argv[1]).with_name("test_actual_recovery.cpp").write_text(
     template.replace("// ACTUAL_RECOVERY", function(source, "static void bulk_recover_stall(")))

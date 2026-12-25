@@ -390,11 +390,9 @@ struct esp_rtl_sdr_handle {
     uint32_t bulk_num = 0;
     uint32_t bulk_len = 0;
     volatile bool streaming = false;
-    /** Live bulk URBs currently submitted (not yet completed without resubmit).
-     * Free-pool gate: free_bulk_pool / stop / reset refuse while >0.
-     * Relies on aligned 32-bit loads plus USB callback serialization
-     * (bulk_cb vs stop/reset under handle lock / streaming=false). */
-    volatile uint32_t live_urbs = 0;
+    // One reservation per bulk URB from first submission through final callback.
+    // A submitter and the USB client task can update this count on different cores.
+    std::atomic<uint32_t> live_urbs{0};
     /** When true, bulk_cb must not resubmit (stop or retune drain). */
     volatile bool pause_resubmit = false;
     /** Set by bulk_cb when a resubmit fails, meaning the bulk IN endpoint has
@@ -2245,6 +2243,35 @@ static void acquisition_discard(esp_rtl_sdr_handle *h, uint32_t reason)
 static void pull_ring_push(esp_rtl_sdr_handle *h, const uint8_t *data, size_t bytes,
                            const esp_rtl_sdr_sample_meta_t *metadata = nullptr);
 
+// A completion may run on the client task before submit returns. Reserve first.
+// A rejected submission never gets a callback, so the submitter releases it.
+static esp_err_t bulk_submit_new(esp_rtl_sdr_handle *h, usb_transfer_t *xfer)
+{
+    h->live_urbs.fetch_add(1);
+    const esp_err_t err = usb_host_transfer_submit(xfer);
+    if (err != ESP_OK) {
+        h->live_urbs.fetch_sub(1);
+    }
+    return err;
+}
+
+static void bulk_resubmit_or_retire(esp_rtl_sdr_handle *h, usb_transfer_t *xfer)
+{
+    if (h->streaming && !h->pause_resubmit && !h->device_gone) {
+        const esp_err_t err = usb_host_transfer_submit(xfer);
+        if (err == ESP_OK) {
+            return; // The resubmitted URB keeps its original reservation.
+        }
+        // A halted endpoint can reject the whole pool. Let the delivery task
+        // clear it and resume the pool outside the USB client callback.
+        RTL_LOGW(h, "bulk resubmit failed: %s; scheduling EP recovery", esp_err_to_name(err));
+        h->ep_stall_recover = true;
+    }
+    xSemaphoreGive(h->bulk_done_sem);
+    // A drain can release the pool as soon as the last callback retires.
+    h->live_urbs.fetch_sub(1);
+}
+
 static void bulk_cb(usb_transfer_t *xfer)
 {
     auto *h = static_cast<esp_rtl_sdr_handle *>(xfer->context);
@@ -2318,21 +2345,7 @@ static void bulk_cb(usb_transfer_t *xfer)
             if (n != static_cast<size_t>(h->bulk_len)) {
                 h->metrics.short_transfers++;
             }
-            if (h->streaming && !h->pause_resubmit && !h->device_gone) {
-                const esp_err_t rs = usb_host_transfer_submit(xfer);
-                if (rs != ESP_OK) {
-                    RTL_LOGW(h, "bulk resubmit failed: %s; scheduling EP recovery",
-                             esp_err_to_name(rs));
-                    h->ep_stall_recover = true;
-                    if (h->live_urbs > 0) {
-                        h->live_urbs--;
-                    }
-                    xSemaphoreGive(h->bulk_done_sem);
-                }
-            } else if (h->live_urbs > 0) {
-                h->live_urbs--;
-                xSemaphoreGive(h->bulk_done_sem);
-            }
+            bulk_resubmit_or_retire(h, xfer);
             return;
         }
         IqSlot *slot = nullptr;
@@ -2383,21 +2396,7 @@ static void bulk_cb(usb_transfer_t *xfer)
                 h->metrics.bytes_total += slot->bytes;
                 h->metrics.blocks_total++;
                 (void)xQueueSend(h->free_q, &slot, 0);
-                if (h->streaming && !h->pause_resubmit && !h->device_gone) {
-                    esp_err_t rs = usb_host_transfer_submit(xfer);
-                    if (rs != ESP_OK) {
-                        RTL_LOGW(h, "bulk resubmit failed: %s; scheduling EP recovery",
-                                 esp_err_to_name(rs));
-                        h->ep_stall_recover = true;
-                        if (h->live_urbs > 0) {
-                            h->live_urbs--;
-                        }
-                        xSemaphoreGive(h->bulk_done_sem);
-                    }
-                } else if (h->live_urbs > 0) {
-                    h->live_urbs--;
-                    xSemaphoreGive(h->bulk_done_sem);
-                }
+                bulk_resubmit_or_retire(h, xfer);
                 return;
             }
             if (h->filled_q != nullptr) {
@@ -2452,38 +2451,7 @@ static void bulk_cb(usb_transfer_t *xfer)
         RTL_LOGW(h, "bulk status=%d bytes=%d", xfer->status, xfer->actual_num_bytes);
     }
 
-    /* Resubmit only while streaming and not draining for stop/retune. */
-    if (h->streaming && !h->pause_resubmit && !h->device_gone) {
-        esp_err_t ret = usb_host_transfer_submit(xfer);
-        if (ret != ESP_OK) {
-            /* A bulk transfer error halts the endpoint, and every later
-             * submit on that pipe then fails. Killing the stream here made a
-             * single error permanent: all bulk_num URBs share h->streaming,
-             * so one failed resubmit retired every one of them and the device
-             * went silent while still reporting STATE_STREAMING.
-             *
-             * That is rare with one dongle and common with two, because they
-             * share a bus. It is what stalled the second receiver at a fixed
-             * byte count with usb_errors=1 and drops=0.
-             *
-             * Ask the delivery task to clear the endpoint and resubmit
-             * instead. usb_host_endpoint_clear() must not be called from this
-             * callback - it runs on the USB client task. */
-            RTL_LOGW(h, "bulk resubmit failed: %s; scheduling EP recovery",
-                     esp_err_to_name(ret));
-            h->ep_stall_recover = true;
-            if (h->live_urbs > 0) {
-                h->live_urbs--;
-            }
-            xSemaphoreGive(h->bulk_done_sem);
-        }
-        /* still in flight after successful resubmit */
-    } else {
-        if (h->live_urbs > 0) {
-            h->live_urbs--;
-        }
-        xSemaphoreGive(h->bulk_done_sem);
-    }
+    bulk_resubmit_or_retire(h, xfer);
 }
 
 /**
@@ -2544,7 +2512,6 @@ static void bulk_resume(esp_rtl_sdr_handle *h)
     if (!h->streaming || h->bulk == nullptr) {
         return;
     }
-    h->live_urbs = 0;
     for (uint32_t i = 0; i < h->bulk_num; ++i) {
         if (h->bulk[i] == nullptr) {
             continue;
@@ -2554,9 +2521,7 @@ static void bulk_resume(esp_rtl_sdr_handle *h)
         h->bulk[i]->num_bytes = h->bulk_len;
         h->bulk[i]->callback = bulk_cb;
         h->bulk[i]->context = h;
-        if (usb_host_transfer_submit(h->bulk[i]) == ESP_OK) {
-            h->live_urbs++;
-        }
+        (void)bulk_submit_new(h, h->bulk[i]);
     }
 }
 
@@ -4592,7 +4557,6 @@ static esp_err_t stop_stream_internal(esp_rtl_sdr_handle *h, uint32_t timeout_ms
             while (xSemaphoreTake(h->bulk_done_sem, 0) == pdTRUE) {
             }
         }
-        h->live_urbs = 0;
         h->pause_resubmit = false;
     } else {
         ESP_LOGW(TAG, "stop: drain timeout live_urbs=%u; skip free_bulk_pool",
@@ -4928,7 +4892,6 @@ esp_err_t esp_rtl_sdr_start(esp_rtl_sdr_handle_t handle,
                  static_cast<unsigned>(handle->cfg.transfer_bytes));
         handle->pending_retune_hz = 0;
         handle->pause_resubmit = false;
-        handle->live_urbs = 0;
         handle->health_emit_blocks = 0;
         handle->last_emitted_health = ESP_RTL_SDR_HEALTH_UNKNOWN;
         ret = run_acquisition_fifo_reset(handle);
@@ -4939,13 +4902,12 @@ esp_err_t esp_rtl_sdr_start(esp_rtl_sdr_handle_t handle,
         handle->streaming = true;
 
         for (uint32_t i = 0; i < handle->bulk_num; ++i) {
-            ret = usb_host_transfer_submit(handle->bulk[i]);
+            ret = bulk_submit_new(handle, handle->bulk[i]);
             if (ret != ESP_OK) {
                 handle->streaming = false;
                 ret = ESP_RTL_SDR_ERR_USB;
                 break;
             }
-            handle->live_urbs++;
         }
         if (ret != ESP_OK) {
             break;
