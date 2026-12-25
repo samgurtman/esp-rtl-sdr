@@ -13,6 +13,10 @@ struct esp_rtl_sdr_handle {
     void *dev = reinterpret_cast<void *>(1), *probe_q = nullptr;
     uint8_t open_addr = 1;
     bool streaming = false;
+    bool destroying = false;
+    uint32_t live_urbs = 0;
+    void *bulk = nullptr;
+    esp_rtl_sdr_metrics_t metrics{};
     esp_rtl_sdr_state_t state = ESP_RTL_SDR_STATE_IDLE;
     RtlProfileId profile = RtlProfileId::Supported;
     esp_rtl_sdr_device_info_t info{};
@@ -54,12 +58,26 @@ static void emit_after_unlock(esp_rtl_sdr_handle *, esp_rtl_sdr_event_t event, c
     expect(!api_locked, "callback must run outside API mutex");
     cb(event, payload, ctx);
 }
+static bool handle_live(const esp_rtl_sdr_handle *h) { return h != nullptr; }
+static bool handle_ok(const esp_rtl_sdr_handle *h) { return handle_live(h) && !h->destroying; }
+static void free_bulk_pool(esp_rtl_sdr_handle *h) {
+    expect(h->live_urbs == 0, "never free a live transfer");
+    h->bulk = nullptr;
+}
 static esp_err_t stop_stream_internal(esp_rtl_sdr_handle *h, unsigned) {
     ++stopped;
     if (h->dev == reinterpret_cast<void *>(2)) ++replacement_cleanup;
     h->streaming = false;
+    if (h->live_urbs) {
+        h->state = ESP_RTL_SDR_STATE_FAULT;
+        return ESP_RTL_SDR_ERR_TIMEOUT;
+    }
+    free_bulk_pool(h);
+    h->state = ESP_RTL_SDR_STATE_IDLE;
     return ESP_OK;
 }
+// ACTUAL_STOP
+// ACTUAL_RESET
 // ACTUAL_DISCONNECT
 static void bind_replacement(esp_rtl_sdr_handle *h) {
     h->dev = reinterpret_cast<void *>(2);
@@ -76,7 +94,7 @@ static esp_err_t platform_init(esp_rtl_sdr_handle *h, Scenario scenario) {
     }
     return ESP_OK;
 }
-static esp_err_t actual_start_phases(esp_rtl_sdr_handle *handle, Scenario scenario) {
+static esp_err_t actual_start_phases(esp_rtl_sdr_handle *handle, Scenario scenario, unsigned live = 0) {
     const uint32_t freq = 146520000;
     [[maybe_unused]] const uint32_t exact_sps = 2400000;
     // ACTUAL_START_ADMISSION
@@ -85,6 +103,8 @@ static esp_err_t actual_start_phases(esp_rtl_sdr_handle *handle, Scenario scenar
         ret = platform_init(handle, scenario);
         if (ret != ESP_OK) break;
         handle->streaming = true;
+        handle->live_urbs = live;
+        if (live) handle->bulk = handle;
         // ACTUAL_START_COMMIT
     } while (0);
     // ACTUAL_START_FAILURE
@@ -112,8 +132,28 @@ static void interrupted(Scenario scenario) {
     expect(actual_start_phases(&h, Scenario::Success) == ESP_OK, "replacement starts");
     expect(started == 1 && h.state == ESP_RTL_SDR_STATE_STREAMING && !h.start_inflight, "replacement remains streaming");
 }
+static void late_completion() {
+    reset();
+    esp_rtl_sdr_handle h;
+    expect(actual_start_phases(&h, Scenario::DisconnectCommit, 1) == ESP_RTL_SDR_ERR_NO_DEVICE,
+           "preserve the startup error when the drain times out");
+    expect(h.state == ESP_RTL_SDR_STATE_FAULT && stopped == 1, "startup keeps the drain fault");
+    expect(esp_rtl_sdr_stop(&h, 1) == ESP_RTL_SDR_ERR_TIMEOUT && stopped == 2,
+           "stop retries the unfinished drain");
+    expect(complete_pending_disconnect(&h), "disconnect finishes with a late transfer");
+    expect(h.state == ESP_RTL_SDR_STATE_FAULT, "disconnect keeps the drain fault");
+    expect(esp_rtl_sdr_stop(&h, 1) == ESP_RTL_SDR_ERR_TIMEOUT && stopped == 3,
+           "stop still retries after disconnect");
+    expect(esp_rtl_sdr_reset(&h) == ESP_RTL_SDR_ERR_BUSY && h.bulk, "reset retains the pool");
+    h.live_urbs = 0; // USB returns the last transfer.
+    expect(esp_rtl_sdr_stop(&h, 1) == ESP_OK && stopped == 4 && !h.bulk, "retry reclaims the pool");
+    expect(esp_rtl_sdr_reset(&h) == ESP_OK, "reset after drain");
+    bind_replacement(&h);
+    expect(actual_start_phases(&h, Scenario::Success) == ESP_OK, "replacement starts after drain");
+}
 int main() {
     try {
+        late_completion();
         interrupted(Scenario::DisconnectInit);
         interrupted(Scenario::DisconnectCommit);
         reset();
